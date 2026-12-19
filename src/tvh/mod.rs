@@ -182,6 +182,11 @@ impl fmt::Display for TvhError {
         match self {
             TvhError::InvalidUrl(s) => write!(f, "Neplatná adresa serveru: {s}"),
             TvhError::Request(s) => write!(f, "Chyba spojení: {s}"),
+            TvhError::Http { status: 403, .. } => write!(
+                f,
+                "Server odmítl přístup (403) - špatné jméno/heslo, nebo uživatel nemá \
+                 potřebná oprávnění"
+            ),
             TvhError::Http { status, body } => {
                 let snippet: String = body.chars().take(200).collect();
                 write!(f, "Server odpověděl chybou {status}: {snippet}")
@@ -248,41 +253,10 @@ impl TvhClient {
     }
 
     /// GET `path` (relative to the base URL), transparently handling a
-    /// Digest or Basic auth challenge on the first 401 response.
+    /// Digest or Basic auth challenge on the first 401 response - see
+    /// [`send`](Self::send).
     fn get(&self, path: &str) -> Result<String, TvhError> {
-        let url = format!("{}{}", self.base_url, path);
-
-        let resp = self
-            .http
-            .get(&url)
-            .send()
-            .map_err(|e| TvhError::Request(e.to_string()))?;
-
-        if resp.status() != reqwest::StatusCode::UNAUTHORIZED {
-            return finish(resp);
-        }
-
-        let header = resp
-            .headers()
-            .get(reqwest::header::WWW_AUTHENTICATE)
-            .and_then(|v| v.to_str().ok())
-            .ok_or(TvhError::AuthFailed)?
-            .to_string();
-
-        let challenge = digest::Challenge::parse(&header).ok_or(TvhError::AuthFailed)?;
-        let request_target = request_target(&url);
-        let auth_header =
-            digest::authorization_header(&challenge, &self.user, &self.password, "GET", &request_target)
-                .ok_or(TvhError::AuthFailed)?;
-
-        let resp2 = self
-            .http
-            .get(&url)
-            .header(reqwest::header::AUTHORIZATION, auth_header)
-            .send()
-            .map_err(|e| TvhError::Request(e.to_string()))?;
-
-        finish(resp2)
+        self.send(reqwest::Method::GET, path, None)
     }
 
     /// `GET api/serverinfo` - used on the connect screen to confirm we can
@@ -590,48 +564,132 @@ impl TvhClient {
     /// (cancel/remove/delete/save) - their response bodies are small
     /// status objects we don't need, so this just returns `()` on success.
     fn post(&self, path: &str, form: &[(&str, &str)]) -> Result<(), TvhError> {
-        let url = format!("{}{}", self.base_url, path);
+        self.send(reqwest::Method::POST, path, Some(form)).map(|_| ())
+    }
 
-        let resp = self
-            .http
-            .post(&url)
-            .form(form)
+    /// Request s přihlášením a jedním opakováním po odhlášení.
+    ///
+    /// Když se jednou pošle špatné heslo, TVHeadend si neúspěšné
+    /// přihlášení pamatuje a další pokusy (i se správným heslem) končí
+    /// chybou 401/403, dokud se nepošle odhlášení - stejně se chová i
+    /// webové rozhraní. Proto: při chybě přihlášení zavoláme
+    /// [`logout`](Self::logout) a zkusíme to ještě jednou. Teprve když
+    /// selže i druhý pokus, vrátíme chybu.
+    fn send(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        form: Option<&[(&str, &str)]>,
+    ) -> Result<String, TvhError> {
+        match self.send_once(method.clone(), path, form) {
+            Err(e) if is_auth_error(&e) => {
+                self.logout();
+                self.send_once(method, path, form).map_err(auth_error_to_friendly)
+            }
+            other => other,
+        }
+    }
+
+    /// Jeden pokus: nejdřív bez přihlášení, na 401 odpovíme podle
+    /// challenge (Digest/Basic) a pošleme znovu.
+    fn send_once(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        form: Option<&[(&str, &str)]>,
+    ) -> Result<String, TvhError> {
+        let url = format!("{}{}", self.base_url, path);
+        let build = |auth: Option<&str>| {
+            let mut req = self.http.request(method.clone(), &url);
+            if let Some(form) = form {
+                req = req.form(form);
+            }
+            if let Some(auth) = auth {
+                req = req.header(reqwest::header::AUTHORIZATION, auth);
+            }
+            req
+        };
+
+        let resp = build(None)
             .send()
             .map_err(|e| TvhError::Request(e.to_string()))?;
 
         if resp.status() != reqwest::StatusCode::UNAUTHORIZED {
-            finish(resp)?;
-            return Ok(());
+            return finish(resp);
         }
 
-        let header = resp
-            .headers()
-            .get(reqwest::header::WWW_AUTHENTICATE)
-            .and_then(|v| v.to_str().ok())
-            .ok_or(TvhError::AuthFailed)?
-            .to_string();
+        let auth_header = self
+            .auth_header_for(&resp, method.as_str(), &url)
+            .ok_or(TvhError::AuthFailed)?;
 
-        let challenge = digest::Challenge::parse(&header).ok_or(TvhError::AuthFailed)?;
-        let request_target = request_target(&url);
-        let auth_header = digest::authorization_header(
-            &challenge,
-            &self.user,
-            &self.password,
-            "POST",
-            &request_target,
-        )
-        .ok_or(TvhError::AuthFailed)?;
-
-        let resp2 = self
-            .http
-            .post(&url)
-            .header(reqwest::header::AUTHORIZATION, auth_header)
-            .form(form)
+        let resp2 = build(Some(auth_header.as_str()))
             .send()
             .map_err(|e| TvhError::Request(e.to_string()))?;
 
-        finish(resp2)?;
-        Ok(())
+        finish(resp2)
+    }
+
+    /// Z 401 odpovědi (hlavička `WWW-Authenticate`) sestaví hlavičku
+    /// `Authorization` pro daný request.
+    fn auth_header_for(
+        &self,
+        resp: &reqwest::blocking::Response,
+        method: &str,
+        url: &str,
+    ) -> Option<String> {
+        let header = resp
+            .headers()
+            .get(reqwest::header::WWW_AUTHENTICATE)?
+            .to_str()
+            .ok()?;
+        let challenge = digest::Challenge::parse(header)?;
+        digest::authorization_header(
+            &challenge,
+            &self.user,
+            &self.password,
+            method,
+            &request_target(url),
+        )
+    }
+
+    /// Odhlášení (`GET logout`, totéž co tlačítko v webovém rozhraní) -
+    /// smaže na serveru zaseknuté neúspěšné přihlášení. Best-effort:
+    /// výsledek nás nezajímá, jen ať server zapomene starý stav. Když si
+    /// server řekne o přihlášení (401), pošleme ho i s aktuálními údaji,
+    /// stejně jako to dělá prohlížeč.
+    pub fn logout(&self) {
+        let url = format!("{}logout", self.base_url);
+        let Ok(resp) = self.http.get(&url).send() else {
+            return;
+        };
+        if resp.status() != reqwest::StatusCode::UNAUTHORIZED {
+            return;
+        }
+        if let Some(auth) = self.auth_header_for(&resp, "GET", &url) {
+            let _ = self
+                .http
+                .get(&url)
+                .header(reqwest::header::AUTHORIZATION, auth)
+                .send();
+        }
+    }
+}
+
+/// Chyba, po které má smysl zkusit odhlášení a nový pokus.
+fn is_auth_error(e: &TvhError) -> bool {
+    matches!(
+        e,
+        TvhError::AuthFailed | TvhError::Http { status: 401 | 403, .. }
+    )
+}
+
+/// 401 i po odhlášení = opravdu špatné jméno/heslo. 403 necháváme jako
+/// HTTP chybu - může to být i chybějící oprávnění (např. uživatel bez
+/// práv k DVR), viz text chyby v [`TvhError`]'s `Display`.
+fn auth_error_to_friendly(e: TvhError) -> TvhError {
+    match e {
+        TvhError::Http { status: 401, .. } => TvhError::AuthFailed,
+        other => other,
     }
 }
 
